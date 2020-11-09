@@ -1,5 +1,5 @@
 
-# Documentation for developing with OpenAMTCloudToolkit-Docs
+# Documentation for development of mkdocs-material documentation site
 
 ## Local Development (docker) (recommended):
 
