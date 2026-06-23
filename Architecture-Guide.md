@@ -2,13 +2,10 @@
 
 This document provides a getting-started overview of the MPS architecture, its components, ports, APIs, and how it fits into the broader Device Management Toolkit.
 
----
 
 ## What is MPS?
 
 MPS is a cloud-side microservice that maintains persistent TLS connections from Intel vPro® / Intel AMT devices via **CIRA** (Client-Initiated Remote Access). It exposes a REST API and WebSocket relay so management consoles can perform out-of-band operations—power control, KVM, SOL, certificates, and more—without the device being directly reachable on the network.
-
----
 
 ## High-Level Architecture
 
@@ -41,8 +38,6 @@ MPS runs **two servers in one process**:
 | **MPS Server** | 4433 | TLS endpoint for AMT devices connecting via CIRA |
 | **Web Server** | 3000 | REST API + WebSocket relay for management clients |
 
----
-
 ## Ports & Network
 
 | Service | Port | Protocol | Direction | Purpose |
@@ -63,8 +58,6 @@ MPS runs **two servers in one process**:
 | 16994 | KVM (remote desktop) |
 | 16995 | SOL (serial over LAN) |
 | 16996 | IDER (IDE redirection) |
-
----
 
 ## Component Overview
 
@@ -106,8 +99,6 @@ src/
 ├── logging/                    # Winston logger
 └── models/                     # TypeScript interfaces & types
 ```
-
----
 
 ## Protocol Stack
 
@@ -160,8 +151,6 @@ Browser                Web Server                       AMT Device
   │◀════ Raw bytes (video frames / input) ══════════════════▶│
   │        (bidirectional streaming)                          │
 ```
-
----
 
 ## API Reference
 
@@ -249,8 +238,6 @@ All endpoints require a JWT Bearer token in the `Authorization` header (unless b
 | GET | `/api/v1/ciracert` | CIRA self-signed certificate (used by RPS) |
 | DELETE | `/api/v1/amt/deactivate/{guid}` | Deactivate AMT on device |
 
----
-
 ## Authentication & Security
 
 ### Request Pipeline
@@ -319,8 +306,6 @@ HTTP Request
               └──────────┘ └────────┘
 ```
 
----
-
 ## Configuration
 
 MPS is configured via environment variables (prefix `MPS_`) or an `.mpsrc` file. Environment variables take precedence.
@@ -356,8 +341,6 @@ MPS is configured via environment variables (prefix `MPS_`) or an `.mpsrc` file.
 | CIRA keepalive interval | 30 seconds | Heartbeat |
 | CIRA window size | 81,920 bytes | Flow control (range: 64KB–1MB) |
 
----
-
 ## Running MPS
 
 ### Docker (recommended)
@@ -383,8 +366,6 @@ ports:
   - "4433:4433"   # CIRA (device connections)
   - "3000:3000"   # REST API + WebSocket
 ```
-
----
 
 ## Quick Start Checklist
 
