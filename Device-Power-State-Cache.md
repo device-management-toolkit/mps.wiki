@@ -32,7 +32,8 @@ flowchart TD
     I -- No --> J[Discard stale result]
     I -- Yes --> K[Write cache values and timestamp]
     K --> L[Reset failure count and schedule normal interval]
-    G -- Failure --> M[Keep cached values and increase retry delay]
+    G -- Primary read failure --> M[Keep cached values and increase retry delay]
+    K -- Database error --> M
 ```
 
 Reads use the same `DeviceAction` and per-device limiter as live AMT operations. A process-wide Bottleneck limiter also caps the number of background reads across the MPS instance.
@@ -91,7 +92,21 @@ Failed refreshes leave the previous values and timestamp unchanged. Consumers sh
 
 The first refresh after connection receives a random delay up to the configured jitter. This spreads work when many devices reconnect together.
 
-After an ordinary failure, the delay doubles for each consecutive failure. The exponent is capped at 6 and the resulting delay cannot exceed 24 hours. A successful refresh or reconnect resets the failure state. The 24-hour value limits the delay between retries; it does not stop retries permanently.
+## Failure tracking and retries
+
+Failure tracking is per device and exists only in the MPS process memory. A failed primary power-state read or a database exception increments the device's consecutive-failure count, preserves the existing cached row, and writes a warning log. Keepalives received before `nextEligible` are skipped and do not create additional errors.
+
+MPS continues retrying for as long as the device remains connected; there is no maximum attempt count and no permanent stop after 24 hours. The delay after failure number *n* is:
+
+```text
+min(refresh interval × 2^min(n, 6), 24 hours)
+```
+
+With the default five-minute interval, consecutive retry delays are 10, 20, 40, 80, 160, and 320 minutes. Further consecutive failures remain at 320 minutes. The 24-hour ceiling is reached only when the configured interval multiplied by 64 would exceed 24 hours.
+
+The failure count resets to zero after a successful refresh. Disconnecting removes the in-memory state, so reconnecting also starts with a zero failure count and a new jitter delay. Restarting MPS likewise loses the in-memory count.
+
+The optional OS power-saving-state read is handled differently: if it fails, MPS logs at `silly` level, uses `0` (unknown), and still treats the refresh as successful when the primary power-state read succeeds and the database call completes without throwing. A stale result from an old connection is discarded without changing the current connection's failure state.
 
 ## Database upgrade
 
