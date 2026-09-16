@@ -32,7 +32,8 @@ flowchart TD
     I -- No --> J[Discard stale result]
     I -- Yes --> K[Write cache values and timestamp]
     K --> L[Reset failure count and schedule normal interval]
-    G -- Primary read failure --> M[Keep cached values and increase retry delay]
+    G -- Timeout --> N[Suspend refresh until reconnect]
+    G -- Other primary read failure --> M[Keep cached values and increase retry delay]
     K -- Database error --> M
 ```
 
@@ -94,9 +95,9 @@ The first refresh after connection receives a random delay up to the configured 
 
 ## Failure tracking and retries
 
-Failure tracking is per device and exists only in the MPS process memory. A failed primary power-state read or a database exception increments the device's consecutive-failure count, preserves the existing cached row, and writes a warning log. Keepalives received before `nextEligible` are skipped and do not create additional errors.
+Failure tracking is per device and exists only in the MPS process memory. A non-timeout primary power-state failure or a database exception increments the device's consecutive-failure count, preserves the existing cached row, and writes a warning log. Keepalives received before `nextEligible` are skipped and do not create additional errors.
 
-MPS continues retrying for as long as the device remains connected; there is no maximum attempt count and no permanent stop after 24 hours. The delay after failure number *n* is:
+For non-timeout failures, MPS continues retrying for as long as the device remains connected; there is no maximum attempt count and no permanent stop after 24 hours. The delay after failure number *n* is:
 
 ```text
 min(refresh interval × 2^min(n, 6), 24 hours)
@@ -104,9 +105,11 @@ min(refresh interval × 2^min(n, 6), 24 hours)
 
 With the default five-minute interval, consecutive retry delays are 10, 20, 40, 80, 160, and 320 minutes. Further consecutive failures remain at 320 minutes. The 24-hour ceiling is reached only when the configured interval multiplied by 64 would exceed 24 hours.
 
-The failure count resets to zero after a successful refresh. Disconnecting removes the in-memory state, so reconnecting also starts with a zero failure count and a new jitter delay. Restarting MPS likewise loses the in-memory count.
+A request timeout is treated differently because the timeout wrapper cannot cancel the underlying WSMAN request, which may continue occupying a per-device limiter slot. After a timeout, MPS suspends background refresh for that connection instead of scheduling another retry. Disconnecting removes the suspended entry, and reconnecting starts again with a zero failure count and a new jitter delay.
 
-The optional OS power-saving-state read is handled differently: if it fails, MPS logs at `silly` level, uses `0` (unknown), and still treats the refresh as successful when the primary power-state read succeeds and the database call completes without throwing. A stale result from an old connection is discarded without changing the current connection's failure state.
+The failure count resets to zero after a successful refresh. Restarting MPS also loses the in-memory failure or suspension state.
+
+The optional OS power-saving-state read is best effort for ordinary errors: MPS logs at `silly` level, uses `0` (unknown), and continues. A timeout from this read is propagated because its underlying request may still hold a limiter slot, so it suspends background refresh for the connection just like a primary-read timeout. A stale result from an old connection is discarded without changing the current connection's failure state.
 
 ## Database upgrade
 
