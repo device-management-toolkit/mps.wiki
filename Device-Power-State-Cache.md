@@ -6,9 +6,48 @@ The existing live endpoint, `GET /api/v1/amt/power/state/:guid`, remains availab
 
 ## Live reads and power actions
 
+Verified against [PR #2660](https://github.com/device-management-toolkit/mps/pull/2660), commit `7919d7a6`. The cache has three update paths:
+
+| Trigger | Cache behavior |
+| --- | --- |
+| CIRA keepalive | Runs the background refresher when enabled and eligible. |
+| `GET /api/v1/amt/power/state/:guid` | Sends the successful live response, then caches the reading already obtained. |
+| `POST /api/v1/amt/power/action/:guid` | Sends the action response, then performs a new device read and caches it when the action succeeds as described below. |
+
 A successful `GET /api/v1/amt/power/state/:guid` returns the live result first, then attempts to cache that same reading. A cache-write exception is logged and does not change the live response. Failed primary reads do not update the cache; the optional OS power-saving-state read falls back to `0` (unknown) on failure, including a timeout.
 
-After a standard power action returns AMT success (`ReturnValue = 0`), MPS sends the action response, then reads the actual device power state and attempts to cache it. Successful OS power-saving-state changes also trigger this read; an OS action that reports the device is already in the requested state returns without an additional refresh. MPS does not infer the cached value from the requested action. A device may still be transitioning when the follow-up read occurs, and a failed follow-up primary read leaves the cache unchanged.
+For `POST /api/v1/amt/power/action/:guid`, after a standard power action returns AMT success (`ReturnValue = 0`), MPS sends the action response, then reads the actual device power state and attempts to cache it. OS actions `500` (full power) and `501` (power saving) also trigger this read when the state-change call returns `0`; an OS action that reports the device is already in the requested state returns without an additional refresh. MPS does not infer the cached value from the requested action. A device may still be transitioning when the follow-up read occurs, and a failed follow-up primary read leaves the cache unchanged.
+
+### POST power-action cache update
+
+HTTP `200` alone does not trigger a cache update: the standard action must return numeric AMT `ReturnValue === 0`, or an OS state-change call must return numeric `0`. Rejected actions, unsupported or unknown OS states, and OS actions already at their target state skip the follow-up read.
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant Route as POST power/action/:guid
+    participant AMT as Intel AMT device
+    participant Cache as refreshCachedPowerState
+    participant DB as Device database
+
+    Client->>Route: Request power action
+    Route->>AMT: Execute power action or OS state change
+    AMT-->>Route: Action result
+    Route-->>Client: HTTP response with action result
+    opt Successful action requiring a follow-up read
+        Route->>Cache: refreshCachedPowerState(req, guid)
+        Cache->>AMT: getPowerState()
+        AMT-->>Cache: Actual CIM power state
+        Cache->>AMT: getOSPowerSavingState()
+        AMT-->>Cache: IPS state, or use 0 if unavailable
+        Cache->>DB: updatePowerState(values, readStartedAt, tenantId)
+        DB-->>Cache: Updated or stale-write no-op
+    end
+```
+
+The helper catches primary-read and database exceptions and logs them; they do not change the action response already sent. If the primary read fails or has no power state, it makes no cache write. An OS-state read failure, including a timeout, uses `0` and still permits caching the primary power state.
+
+Code references: [GET cache update](https://github.com/device-management-toolkit/mps/blob/7919d7a614cd9e1aa8e023aa11592fc766e4cc21/src/routes/amt/getPowerState.ts#L36-L42), [standard POST action](https://github.com/device-management-toolkit/mps/blob/7919d7a614cd9e1aa8e023aa11592fc766e4cc21/src/routes/amt/powerAction.ts#L60-L63), [OS action](https://github.com/device-management-toolkit/mps/blob/7919d7a614cd9e1aa8e023aa11592fc766e4cc21/src/routes/amt/powerAction.ts#L129-L147), and [read-and-cache helper](https://github.com/device-management-toolkit/mps/blob/7919d7a614cd9e1aa8e023aa11592fc766e4cc21/src/utils/powerStateCache.ts#L24-L51).
 
 These route-triggered updates remain active when `power_state_refresh_interval` is `0`. They do not reset the background refresher's schedule, failure count, or timeout suspension. The background refresher still updates devices that no client is actively reading.
 
@@ -50,7 +89,7 @@ flowchart TD
 
 Reads use the same `DeviceAction` and per-device limiter as live AMT operations. A process-wide Bottleneck limiter also caps the number of background reads across the MPS instance.
 
-## Request sequence
+## Background refresh request sequence
 
 ```mermaid
 sequenceDiagram
@@ -104,7 +143,7 @@ Failed refreshes leave the previous values and timestamp unchanged. Consumers sh
 
 The first refresh after connection receives a random delay up to the configured jitter. This spreads work when many devices reconnect together.
 
-## Failure tracking and retries
+## Background failure tracking and retries
 
 Failure tracking is per device and exists only in the MPS process memory. A non-timeout primary power-state failure or a database exception increments the device's consecutive-failure count, preserves the existing cached row, and writes a warning log. Keepalives received before `nextEligible` are skipped and do not create additional errors.
 
