@@ -170,3 +170,97 @@ Fresh PostgreSQL installations receive the cache columns from `data/initMPS.sql`
 ## Scaling behavior
 
 Only the MPS instance holding a device's CIRA tunnel performs background refresh for that device. Consequently, adding MPS instances does not multiply reads for an individual device. Per-device in-flight tracking prevents overlapping refreshes, while the process-wide limiter bounds total background work on each instance.
+
+## Review Feedback
+
+1. **The choice of a CIRA-triggered refresh needs justification.** What alternatives were evaluated, ex: a periodic background sweep that queries device power state through `DeviceAction` without waiting for CIRA keepalives and any other ? Having alternatives described and compared is important to help understand the chose solution.
+
+> NOTE: The design documented in this document is sound for a CIRA-backed cache, but it has a few gaps/improvements that are worth calling out against [device-management-toolkit/mps#2614](https://github.com/device-management-toolkit/mps/issues/2614) as listed below:
+
+2. **Freshness is still bounded by keepalive cadence.** A device can become stale well past `power_state_refresh_interval` if keepalives are sparse or delayed, because the refresh check only re-evaluates on keepalive arrival.
+    - **Recommendation:** keep the keepalive trigger as the fast path, but add a bounded internal sweep that rechecks devices past `nextEligible` without changing the public API.
+3. **Timeout-suspended refreshes need a retry path.** A device that hits a timeout can remain stale while the socket remains open. The same internal sweep can be used to retry timeout-suspended devices after a fixed cooldown instead of requiring a reconnect.
+    - **Recommendation:** when a device times out, keep the suspension state but schedule a bounded retry after a cooldown so the cache is recoverable without an explicit reconnect event.
+4. **This design is limited to CIRA-connected devices and leaves a gap for non-CIRA devices.** The refresh mechanism depends on CIRA keepalives and the MPS `devices` map, so devices that do not establish a CIRA connection will never populate `powerState` or `powerStateUpdatedAt`. As a result, the design cannot provide fleet-wide power-state visibility when the fleet includes directly reachable or otherwise non-CIRA devices.
+    - **Recommendation:** document the CIRA-only scope and the resulting non-CIRA coverage gap explicitly. If power-state visibility for non-CIRA devices is required, add a separate transport-aware background sweep for devices with configured direct connectivity. The sweep should use bounded concurrency, skip devices already in progress, apply timeout and retry backoff, and update the cache only after confirming that the device context is still valid.
+5. **Bulk power-state retrieval is still the missing piece.** `GET /api/v1/devices` is a good default fleet path, but an additive bulk-by-GUID endpoint such as `POST /api/v1/devices/powerstate` is the more direct answer to [#2614](https://github.com/device-management-toolkit/mps/issues/2614)(**Acceptance Criteria, point 3 - If bulk support is implemented in MPS, provide an efficient way to retrieve the power state of multiple devices.**). It should return per-device state plus a freshness indicator so callers can decide when to fall back to a live read.
+    - **Recommendation:** add a cached bulk read endpoint that accepts a GUID list and returns state plus a freshness signal such as `stale` or `powerStateUpdatedAt`, keeping the existing list response unchanged for backward compatibility. A simple API flow could be:
+
+        ```text
+        POST /api/v2/devices/powerstate
+        {
+            "deviceGuids": ["guid-1", "guid-2"]
+        }
+
+        200 OK
+        {
+            "results": [
+                {
+                    "deviceGuid": "guid-1",
+                    "powerState": 2,
+                    "osPowerSavingState": 0,
+                    "powerStateUpdatedAt": "2026-09-18T10:15:00Z",
+                    "stale": false
+                },
+                {
+                    "deviceGuid": "guid-2",
+                    "powerState": 5,
+                    "osPowerSavingState": 1,
+                    "powerStateUpdatedAt": "2026-09-18T09:20:00Z",
+                    "stale": true
+                }
+            ]
+        }
+        ```
+
+     The endpoint returns the latest cached observation and does not open a live
+     WSMAN request for every device. Callers can use `stale` or
+     `powerStateUpdatedAt` to decide whether a current single-device read is
+     required.
+6. **Future bulk power actions are a gap not captured by this design.**  [#2614](https://github.com/device-management-toolkit/mps/issues/2614)(**Acceptance Criteria, point 6 - Consider how the design could be extended to support future bulk power operations.**) also calls for extensibility toward bulk operations such as power on, power off, and reset, but the current document addresses cached state retrieval only. Power actions are not a cached-read problem and cannot reuse the cached response model.
+    - **Recommendation:** define bulk actions as a separate asynchronous API with job correlation, idempotency, per-device status and partial-result reporting, and a dedicated concurrency budget so large requests do not starve interactive operations or background refreshes. A simple API flow could be:
+
+        ```text
+        POST /api/v2/devices/power-actions
+        {
+            "action": "power_on",
+            "deviceGuids": ["guid-1", "guid-2"],
+            "idempotencyKey": "request-123"
+        }
+
+        202 Accepted
+        {
+            "jobId": "job-456",
+            "accepted": ["guid-1", "guid-2"],
+            "rejected": []
+        }
+
+        GET /api/v2/devices/power-actions/job-456
+
+        200 OK
+        {
+            "jobId": "job-456",
+            "status": "in_progress",
+            "results": [
+                { "deviceGuid": "guid-1", "status": "in_progress" },
+                { "deviceGuid": "guid-2", "status": "in_progress" }
+            ]
+        }
+
+        GET /api/v2/devices/power-actions/job-456
+
+        200 OK
+        {
+            "jobId": "job-456",
+            "status": "completed",
+            "results": [
+                { "deviceGuid": "guid-1", "status": "succeeded" },
+                { "deviceGuid": "guid-2", "status": "timeout", "error": "Device did not respond" }
+            ]
+        }
+        ```
+
+        > NOTE: `idempotencyKey` lets retries return the existing `jobId` instead of
+        repeating the power action. The same key must represent the same request;
+        otherwise, return `409 Conflict`. Scope keys by tenant or caller and retain
+        them for a bounded period.
